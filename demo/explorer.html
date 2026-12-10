@@ -1,0 +1,30 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>Aevum Explorer — InvoicePay payments</title>
+  <style>body{margin:0;background:#0f172a;color:#f1f5f9;font-family:system-ui,sans-serif;padding:2rem 3rem}
+  h1{font-size:1.6rem;margin:0 0 .3rem} .sub{color:#94a3b8;margin-bottom:1.5rem}
+  .card{background:#1e293b;border-radius:.75rem;padding:1.2rem 1.4rem;margin-bottom:1.2rem}
+  .title{font-size:1.2rem;font-weight:700;margin-bottom:.7rem}
+  .row{margin:.35rem 0;font-size:1rem} .row span{color:#94a3b8;display:inline-block;width:7.5rem}
+  code{font-size:.92rem;background:#0f172a;padding:.15rem .4rem;border-radius:.3rem} .ok{color:#4ade80}
+  .foot{color:#64748b;font-size:.85rem;margin-top:1rem}</style></head><body>
+  <h1>Aevum Testnet Explorer</h1>
+  <div class="sub">Two InvoicePay payments — live data from explorer-test.qday.info</div>
+  
+  <div class="card">
+    <div class="title">Payment 1 — standard · approve + pay</div>
+    <div class="row"><span>Tx hash</span><code>explorer-test.qday.info/tx/0x761cd783f209c2f860e61f3b3d8f01f95f3fafe1cc066bf0fdb1c6176c1cea48</code></div>
+    <div class="row"><span>Status</span><b class="ok">success</b> &nbsp;·&nbsp; Block 5303987 &nbsp;·&nbsp; Gas used 64097</div>
+    <div class="row"><span>Method</span><code>pay</code></div>
+    <div class="row"><span>From → To</span><code>0x9FD9F386bF… → 0x8761FCa68d…</code></div>
+    <div class="row"><span>Receipt</span><code>Paid event — invoice 0xe7905a6bddc2…, 2.5 tUSD8</code></div>
+  </div>
+
+  <div class="card">
+    <div class="title">Payment 2 — gasless · payWithAuthorization</div>
+    <div class="row"><span>Tx hash</span><code>explorer-test.qday.info/tx/0x55172900d39fa46d572a20f8797260ea4699f3eae176f953395e161340145b80</code></div>
+    <div class="row"><span>Status</span><b class="ok">success</b> &nbsp;·&nbsp; Block 5304015 &nbsp;·&nbsp; Gas used 104630</div>
+    <div class="row"><span>Method</span><code>payWithAuthorization</code></div>
+    <div class="row"><span>From → To</span><code>0xE6e1f240E0… → 0x8761FCa68d…</code></div>
+    <div class="row"><span>Receipt</span><code>Paid event — invoice 0xafefe2b5adf0…, 1.0 tUSD8</code></div>
+  </div>
+  <div class="foot">Contract 0x8761FCa68debAFdf8417F4c5734d209978d49892 · tUSD8 0x4565…33483 · chain 44005</div>
+  </body></html>
