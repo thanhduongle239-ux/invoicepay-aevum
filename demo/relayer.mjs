@@ -59,6 +59,33 @@ const provider = new ethers.JsonRpcProvider(RPC_URL);
 const wallet = new ethers.Wallet(RELAYER_KEY, provider);
 const pay = new ethers.Contract(INVOICEPAY, INVOICEPAY_ABI, provider);
 
+// Chain id, resolved once at startup (with retries — the egress proxy
+// occasionally 403s/EPROTOs and must never kill the process). /health
+// serves this cached value and makes NO rpc call, so health polls can
+// never crash the relayer. Falls back to the known Aevum testnet id.
+let cachedChainId = Number(process.env.CHAIN_ID || 44005);
+async function resolveChainId() {
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    try {
+      cachedChainId = Number((await provider.getNetwork()).chainId);
+      return;
+    } catch (err) {
+      console.error(`getNetwork attempt ${attempt}/5 failed: ${err?.code || err?.message || err}`);
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+  }
+  console.error(`getNetwork failed after 5 attempts — using cached chainId ${cachedChainId}`);
+}
+
+// Belt and braces: one bad RPC must never kill the process again. Log
+// and keep serving; the /relay handler already returns 500 on RPC errors.
+process.on("unhandledRejection", (err) => {
+  console.error("unhandledRejection (ignored, staying up):", err?.message || err);
+});
+process.on("uncaughtException", (err) => {
+  console.error("uncaughtException (ignored, staying up):", err?.message || err);
+});
+
 const inflight = new Set(); // invoiceIds currently being relayed
 const perPayer = new Map(); // payer -> [timestamps of relays in the last hour]
 
@@ -78,10 +105,11 @@ function sendJson(res, code, obj) {
 
 const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && req.url === "/health") {
-    const net = await provider.getNetwork();
+    // No RPC call here on purpose — serves the cached chain id so a
+    // transient proxy/RPC failure can never crash the relayer.
     return sendJson(res, 200, {
       ok: true,
-      chainId: Number(net.chainId),
+      chainId: cachedChainId,
       invoicePay: INVOICEPAY,
       relayer: wallet.address,
     });
@@ -166,8 +194,8 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-const net = await provider.getNetwork();
-const chainId = Number(net.chainId);
+await resolveChainId();
+const chainId = cachedChainId;
 // Guardrail 8: never run on the real testnet with a public anvil key.
 if (chainId === 44005 && ANVIL_ACCOUNTS.has(wallet.address.toLowerCase())) {
   console.error(`REFUSED: relayer key ${wallet.address} is a public anvil account; not allowed on testnet.`);
