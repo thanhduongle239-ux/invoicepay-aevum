@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>InvoicePay — pay invoices in tUSD8 on Aevum</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; color: #1a1a1a; }
+  h1 { font-size: 1.4rem; } h2 { font-size: 1.1rem; margin-top: 2rem; border-top: 1px solid #ddd; padding-top: 1rem; }
+  label { display: block; margin: .5rem 0 .15rem; font-size: .9rem; color: #555; }
+  input, select { width: 100%; padding: .5rem; font-size: .95rem; box-sizing: border-box; }
+  button { margin-top: .6rem; padding: .55rem 1rem; font-size: .95rem; cursor: pointer; }
+  button.primary { background: #111; color: #fff; border: none; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+  #log { background: #f6f6f6; border: 1px solid #ddd; padding: .8rem; white-space: pre-wrap; font-family: monospace; font-size: .85rem; min-height: 8rem; }
+  .ok { color: #0a7a2f; } .err { color: #b00020; }
+  .muted { color: #666; font-size: .85rem; }
+  code { background: #eee; padding: 0 .3em; }
+</style>
+<script type="importmap">
+{ "imports": { "ethers": "https://cdn.jsdelivr.net/npm/ethers@6.13.2/dist/ethers.min.js" } }
+</script>
+</head>
+<body>
+<h1>InvoicePay — invoices payable in tUSD8 on Aevum</h1>
+<p class="muted">Merchant creates an invoice; the buyer pays it in tUSD8 — either the standard
+way (approve + pay) or <b>gasless</b> (sign off-chain, a relayer submits). The receipt is the
+on-chain <code>Paid</code> event. Works on Aevum testnet (chain 44005) and on a local
+anvil fork (chain 440050). No backend except the optional relayer.</p>
+
+<h2>1. Connect</h2>
+<button id="connect">Connect MetaMask</button>
+<span id="account" class="muted"></span>
+<div class="row">
+  <div>
+    <label>InvoicePay contract</label>
+    <input id="payAddr" value="0x8761FCa68debAFdf8417F4c5734d209978d49892">
+    <p class="muted">Fork deployment 9/12. After a testnet deploy, paste the new address here.</p>
+  </div>
+  <div>
+    <label>Relayer URL (for gasless pay)</label>
+    <input id="relayerUrl" value="http://127.0.0.1:8787">
+  </div>
+</div>
+<button id="addTestnet">Add / switch to Aevum testnet (44005)</button>
+<button id="addFork">Add / switch to local fork (440050)</button>
+<p class="muted">tUSD8: <code>0x456569838f1d43009A91ebA4263147Afd7233483</code> (6 decimals)</p>
+
+<h2>2. Merchant — create an invoice</h2>
+<div class="row">
+  <div><label>Payer address</label><input id="payer" placeholder="0x…"></div>
+  <div><label>Amount (tUSD8)</label><input id="amount" type="number" step="0.000001" min="0" placeholder="25"></div>
+</div>
+<label>Memo</label><input id="memo" placeholder="Logo design — March">
+<button id="create" class="primary">Create invoice</button>
+<p id="created" class="muted"></p>
+
+<h2>3. Look up an invoice</h2>
+<label>Invoice ID (0x… hash, or a short name — we hash it with keccak256)</label>
+<input id="lookupId" placeholder="demo-invoice-001">
+<button id="lookup">Look up</button>
+<pre id="invoice" class="muted"></pre>
+
+<h2>4. Buyer — pay</h2>
+<p class="muted">Pay the invoice from the lookup above. Standard costs ~137k gas (approve + pay);
+gasless costs the buyer <b>0 gas</b> — the relayer pays and the signature is free.</p>
+<button id="payStd" class="primary">Pay standard (approve + pay)</button>
+<button id="payGasless" class="primary">Pay gasless (sign + relay)</button>
+<p id="payResult" class="muted"></p>
+
+<h2>5. Receipt</h2>
+<button id="receipt">Show receipt (Paid event)</button>
+<pre id="receiptOut" class="muted"></pre>
+
+<h2>Log</h2>
+<div id="log"></div>
+
+<script type="module">
+import { ethers } from "ethers";
+
+const TUSD8 = "0x456569838f1d43009A91ebA4263147Afd7233483";
+const PAY_ABI = [
+  "function createInvoice(bytes32 invoiceId, address payer, uint256 amount, uint64 dueAt, string memo)",
+  "function pay(bytes32 invoiceId)",
+  "function payWithAuthorization(bytes32 invoiceId, uint256 validAfter, uint256 validBefore, uint8 v, bytes32 r, bytes32 s)",
+  "function cancelInvoice(bytes32 invoiceId)",
+  "function invoiceOf(bytes32) view returns (tuple(address payer, uint256 amount, uint64 dueAt, uint64 paidAt, uint8 status, string memo))",
+  "function authorizationNonce(bytes32) view returns (bytes32)",
+  "function isPaid(bytes32) view returns (bool)",
+  "function merchant() view returns (address)",
+  "event InvoiceCreated(bytes32 indexed invoiceId, address indexed merchant, address indexed payer, uint256 amount, uint64 dueAt)",
+  "event Paid(bytes32 indexed invoiceId, address indexed payer, uint256 amount, uint64 paidAt)",
+];
+const TOKEN_ABI = [
+  "function approve(address spender, uint256 amount) returns (bool)",
+  "function balanceOf(address) view returns (uint256)",
+  "function decimals() view returns (uint8)",
+];
+const STATUS = ["NONE", "UNPAID", "PAID", "CANCELLED"];
+
+const $ = (id) => document.getElementById(id);
+const logEl = $("log");
+function log(msg, cls) {
+  const line = document.createElement("div");
+  if (cls) line.className = cls;
+  line.textContent = msg;
+  logEl.appendChild(line);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+let provider, signer, pay, token, invoiceId;
+
+async function ensure() {
+  if (!window.ethereum) throw new Error("MetaMask not found");
+  provider = new ethers.BrowserProvider(window.ethereum);
+  signer = await provider.getSigner();
+  const addr = $("payAddr").value.trim();
+  pay = new ethers.Contract(addr, PAY_ABI, signer);
+  token = new ethers.Contract(TUSD8, TOKEN_ABI, signer);
+  return addr;
+}
+
+function idFrom(input) {
+  const s = input.trim();
+  if (/^0x[0-9a-fA-F]{64}$/.test(s)) return s;
+  return ethers.keccak256(ethers.toUtf8Bytes(s));
+}
+
+$("connect").onclick = async () => {
+  try {
+    await window.ethereum.request({ method: "eth_requestAccounts" });
+    await ensure();
+    const a = await signer.getAddress();
+    const net = await provider.getNetwork();
+    $("account").textContent = ` ${a} — chain ${net.chainId}`;
+    log(`connected ${a} on chain ${net.chainId}`, "ok");
+  } catch (e) { log("connect failed: " + (e.reason || e.message), "err"); }
+};
+
+async function switchChain(chainId, name, rpc, explorer) {
+  try {
+    await window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId: "0x" + chainId.toString(16) }] });
+  } catch (e) {
+    if (e.code === 4902) {
+      await window.ethereum.request({ method: "wallet_addEthereumChain", params: [{ chainId: "0x" + chainId.toString(16), chainName: name, rpcUrls: [rpc], nativeCurrency: { name: "tQDAY", symbol: "tQDAY", decimals: 18 }, blockExplorerUrls: [explorer] }] });
+    } else throw e;
+  }
+}
+$("addTestnet").onclick = async () => {
+  try { await switchChain(44005, "Aevum Testnet", "https://rpc-test.qday.info", "https://explorer-test.qday.info"); log("switched to Aevum testnet (44005)", "ok"); }
+  catch (e) { log("switch failed: " + (e.reason || e.message), "err"); }
+};
+$("addFork").onclick = async () => {
+  try { await switchChain(440050, "Aevum Fork (local)", "http://127.0.0.1:8555", "https://explorer-test.qday.info"); log("switched to local fork (440050)", "ok"); }
+  catch (e) { log("switch failed: " + (e.reason || e.message), "err"); }
+};
+
+$("create").onclick = async () => {
+  try {
+    await ensure();
+    const payer = $("payer").value.trim();
+    const amount = ethers.parseUnits($("amount").value || "0", 6);
+    const memo = $("memo").value || "";
+    invoiceId = ethers.keccak256(ethers.toUtf8Bytes("inv-" + Date.now()));
+    log(`creating invoice ${invoiceId} for ${payer}, ${ethers.formatUnits(amount, 6)} tUSD8…`);
+    const tx = await pay.createInvoice(invoiceId, payer, amount, 0, memo);
+    const rc = await tx.wait();
+    $("created").textContent = `Invoice ID: ${invoiceId} (tx ${rc.hash}, gas ${rc.gasUsed})`;
+    log(`invoice created, tx ${rc.hash}, gas ${rc.gasUsed}`, "ok");
+  } catch (e) { log("create failed: " + (e.reason || e.message), "err"); }
+};
+
+$("lookup").onclick = async () => {
+  try {
+    await ensure();
+    invoiceId = idFrom($("lookupId").value);
+    const inv = await pay.invoiceOf(invoiceId);
+    $("invoice").textContent =
+      `id:      ${invoiceId}\n` +
+      `payer:   ${inv.payer}\n` +
+      `amount:  ${ethers.formatUnits(inv.amount, 6)} tUSD8\n` +
+      `dueAt:   ${inv.dueAt === 0n ? "(none)" : new Date(Number(inv.dueAt) * 1000).toISOString()}\n` +
+      `paidAt:  ${inv.paidAt === 0n ? "(unpaid)" : new Date(Number(inv.paidAt) * 1000).toISOString()}\n` +
+      `status:  ${STATUS[Number(inv.status)]}\n` +
+      `memo:    ${inv.memo}`;
+    log(`looked up ${invoiceId} — ${STATUS[Number(inv.status)]}`, "ok");
+  } catch (e) { log("lookup failed: " + (e.reason || e.message), "err"); }
+};
+
+$("payStd").onclick = async () => {
+  try {
+    await ensure();
+    if (!invoiceId) invoiceId = idFrom($("lookupId").value);
+    const inv = await pay.invoiceOf(invoiceId);
+    log(`approving ${ethers.formatUnits(inv.amount, 6)} tUSD8…`);
+    const a = await token.approve(await pay.getAddress(), inv.amount);
+    await a.wait();
+    log("approved, paying…");
+    const t0 = Date.now();
+    const tx = await pay.pay(invoiceId);
+    const rc = await tx.wait();
+    $("payResult").textContent = `Paid (standard). tx ${rc.hash}, gas ${rc.gasUsed}, ${Date.now() - t0} ms.`;
+    log(`paid standard, tx ${rc.hash}, gas ${rc.gasUsed}`, "ok");
+  } catch (e) { log("pay failed: " + (e.reason || e.message), "err"); }
+};
+
+$("payGasless").onclick = async () => {
+  try {
+    await ensure();
+    if (!invoiceId) invoiceId = idFrom($("lookupId").value);
+    const inv = await pay.invoiceOf(invoiceId);
+    const net = await provider.getNetwork();
+    // tUSD8's domain separator is CHAIN-AWARE: the domain chainId must be the
+    // chain the tx will land on (44005 on testnet, 440050 on the local fork).
+    const domain = { name: "tUSD8", version: "2", chainId: Number(net.chainId), verifyingContract: TUSD8 };
+    const types = { ReceiveWithAuthorization: [
+      { name: "from", type: "address" }, { name: "to", type: "address" },
+      { name: "value", type: "uint256" }, { name: "validAfter", type: "uint256" },
+      { name: "validBefore", type: "uint256" }, { name: "nonce", type: "bytes32" } ] };
+    const nonce = await pay.authorizationNonce(invoiceId);
+    const validAfter = 0;
+    const validBefore = Math.floor(Date.now() / 1000) + 3600;
+    const from = await signer.getAddress();
+    const message = { from, to: await pay.getAddress(), value: inv.amount, validAfter, validBefore, nonce };
+    log(`signing EIP-3009 auth (chain ${net.chainId}, valid 1h)…`);
+    const sig = await signer.signTypedData(domain, types, message);
+    const { v, r, s } = ethers.Signature.from(sig);
+    log("signed — sending to relayer (buyer pays 0 gas)…");
+    const t0 = Date.now();
+    const res = await fetch($("relayerUrl").value.replace(/\/$/, "") + "/relay", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ invoicePay: await pay.getAddress(), invoiceId, from, amount: inv.amount.toString(), validAfter, validBefore, v, r, s }),
+    });
+    const out = await res.json();
+    if (!out.ok) throw new Error(out.error);
+    $("payResult").textContent = `Paid (gasless). tx ${out.txHash}, ${Date.now() - t0} ms. Buyer paid 0 gas.`;
+    log(`paid gasless via relayer, tx ${out.txHash}`, "ok");
+  } catch (e) { log("gasless pay failed: " + (e.reason || e.message), "err"); }
+};
+
+$("receipt").onclick = async () => {
+  try {
+    await ensure();
+    if (!invoiceId) invoiceId = idFrom($("lookupId").value);
+    const filter = pay.filters.Paid(invoiceId);
+    const latest = await provider.getBlockNumber();
+    // Aevum getLogs caps at 1,000 blocks per call — chunk the scan.
+    const CHUNK = 1000;
+    let events = [];
+    for (let from = Math.max(0, latest - 100000); from <= latest; from += CHUNK) {
+      const to = Math.min(from + CHUNK - 1, latest);
+      events = events.concat(await pay.queryFilter(filter, from, to));
+      if (events.length) break;
+    }
+    if (!events.length) { $("receiptOut").textContent = "No Paid event found for this invoice (yet)."; return; }
+    const e = events[0];
+    $("receiptOut").textContent =
+      `RECEIPT — InvoicePay\n` +
+      `invoice:  ${e.args.invoiceId}\n` +
+      `payer:    ${e.args.payer}\n` +
+      `amount:   ${ethers.formatUnits(e.args.amount, 6)} tUSD8\n` +
+      `paidAt:   ${new Date(Number(e.args.paidAt) * 1000).toISOString()}\n` +
+      `tx:       ${e.transactionHash}\n` +
+      `block:    ${e.blockNumber}`;
+    log("receipt found in Paid event", "ok");
+  } catch (e) { log("receipt failed: " + (e.reason || e.message), "err"); }
+};
+</script>
+</body>
+</html>
